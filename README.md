@@ -98,6 +98,7 @@ frontend needs no changes.
 | `short` | Tag / callback value, e.g. `lite` → `[lite]`. Must be unique; reserved words like `auto`/`png` are auto-suffixed. |
 | `desc`, `note` | UI description and bot menu note (either falls back to the other). |
 | `edit` | `true` if the model accepts `/v1/images/edits`. |
+| `selfCorrection` | Optional boolean. Sends `self_correction`; omit to keep the API default (usually `true`), or set `false` to skip the extra quality pass. |
 | `sizes` | Preset sizes; `auto` is always added. |
 | `sizeMode` | `fixed` (presets only), `flex` (custom sizes checked by `sizeRule`), or `any`. |
 | `sizeRule` | For `flex`: `step` (default 32), `min`/`max` (default 512/4096), `maxRatio` (default 3). |
@@ -107,6 +108,23 @@ entry; stored bot settings self-heal to the default. If a model gets new
 capabilities (editing, a new size rule), that is still just manifest data —
 never a code change. The server validates every `/api/generate` request
 against the catalog (model exists, size legal, edit capability if editing).
+
+### Long generations (2–10 minutes)
+
+Cloudflare's edge gives an origin **125 seconds** to start a response (Proxy
+Read Timeout; only Enterprise zones can raise it). Image jobs can take longer,
+so `/api/generate` switches to a streaming response after 60 seconds, writes a
+whitespace heartbeat every 15 seconds, then streams the real JSON when
+SenseNova finishes. `JSON.parse` ignores the leading whitespace, so the
+frontend is unchanged. The default cap is **10 minutes**:
+
+- `GENERATION_TIMEOUT_MS` — total time allowed, default `600000` (10 min).
+- `GENERATION_STREAM_AFTER_MS` — when the heartbeat starts, default `60000`.
+  Keep it below `125000` so Cloudflare sees bytes before its proxy timeout.
+
+`render/server.js` uses the same streaming pattern. This does **not** raise
+Telegram's ~60 s webhook timeout — use the Render long-poll bot (below) for
+long Telegram jobs.
 
 ## Get an API key
 
@@ -134,6 +152,7 @@ against the catalog (model exists, size legal, edit capability if editing).
    - `LOGIN_PASSWORD` = the password visitors must enter (pick something strong — it is the only gate)
    - Optional: `DEMO_PASSWORD` — a second, capped password for sharing (see "Usage budget"); `DEMO_LIMIT` (default 30), `QUOTA_CAP` (default 1500).
    - Optional: `MODEL_DISCOVERY=off` disables the hourly `/v1/models` check. Model overrides live in KV (reuse `LOGS` or bind `MODELS`) — see "Updating models".
+   - Optional: `GENERATION_TIMEOUT_MS` (default 600000 = 10 min) and `GENERATION_STREAM_AFTER_MS` (default 60000) — see "Long generations".
 
 ### Usage budget & demo access
 
@@ -165,6 +184,8 @@ zero npm dependencies, so Render's free tier works fine.
      `LOGIN_PASSWORD` = your chosen access password
    - Optional: `MODELS_JSON` — a full catalog override (otherwise
      `public/models.json` is used; see "Updating models").
+   - Optional: `GENERATION_TIMEOUT_MS` / `GENERATION_STREAM_AFTER_MS` — same
+     long-generation knobs as Pages.
 4. Deploy. Render reads `PORT` from its environment automatically.
 
 > Note: Render's free tier sleeps after 15 min of inactivity, so the first

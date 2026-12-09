@@ -17,6 +17,7 @@
 import { createServer } from "node:http";
 import { readFile, writeFile } from "node:fs/promises";
 import { loadCatalog } from "./models.js";
+import { upstreamErrorMessage } from "../shared/upstream.js";
 import {
   defaultsFor, editModelId, helpTags, isSizeValid, modelIdByShort, modelInfo,
 } from "../shared/catalog.js";
@@ -343,15 +344,14 @@ async function runImageJob(chatId, endpoint, label, { prompt, s, images }, cat) 
         response_format: "b64_json",
         watermark: s.watermark,
         prompt_extend: s.prompt_extend,
+        ...(typeof modelInfo(cat, s.model).selfCorrection === "boolean" ? { self_correction: modelInfo(cat, s.model).selfCorrection } : {}),
         ...(images ? { images } : {}),
       }),
       // no AbortSignal: wait as long as SenseNova needs
     });
     const bodyText = await res.text();
     if (!res.ok) {
-      let message = `HTTP ${res.status}`;
-      try { message = JSON.parse(bodyText)?.error?.message || message; } catch {}
-      throw new Error(message);
+      throw new Error(upstreamErrorMessage(bodyText, res.status));
     }
     const item = JSON.parse(bodyText)?.data?.[0];
     if (!item?.b64_json) throw new Error("The API returned no image data.");

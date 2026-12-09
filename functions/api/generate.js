@@ -1,14 +1,26 @@
 /* POST /api/generate — proxied to SenseNova /v1/images/{generations|edits}.
  * Auth is enforced by functions/api/_middleware.js.
  * Secrets: SENSENOVA_API_KEY, LOGIN_PASSWORD (Pages env vars).
+ *
+ * Cloudflare's edge gives an origin 125 s to start its response (Proxy Read
+ * Timeout, not configurable below Enterprise). SenseNova image jobs can take
+ * several minutes, so once a job passes GENERATION_STREAM_AFTER_MS (default
+ * 60 s) we return a 200 with a streaming body immediately, write a whitespace
+ * heartbeat every 15 s, then stream the JSON when the upstream finishes.
+ * JSON.parse ignores the leading whitespace, so the browser still uses
+ * res.json() unchanged. The default hard cap is 10 minutes.
  */
-
-const UPSTREAM = "https://token.sensenova.ai/v1/images";
 
 import { sessionRole } from "../_shared/auth.js";
 import { usedDemo, bumpDemo, bumpGlobal, demoLimit } from "../_shared/quota.js";
 import { readCatalog } from "../_shared/models.js";
 import { isSizeValid } from "../../shared/catalog.js";
+import { upstreamErrorMessage } from "../../shared/upstream.js";
+
+const UPSTREAM = "https://token.sensenova.ai/v1/images";
+const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_STREAM_AFTER_MS = 60 * 1000;
+const HEARTBEAT_MS = 15 * 1000;
 
 const json = (obj, status = 200) =>
   new Response(JSON.stringify(obj), {
@@ -16,7 +28,20 @@ const json = (obj, status = 200) =>
     headers: { "Content-Type": "application/json" },
   });
 
+const positive = (value, fallback) => {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+
 export async function onRequestPost(context) {
+  try {
+    return await handleGenerate(context);
+  } catch (err) {
+    return json({ error: { message: `Generation failed: ${err?.message || err}` } }, 500);
+  }
+}
+
+async function handleGenerate(context) {
   const { request, env } = context;
 
   if (!env.SENSENOVA_API_KEY) {
@@ -65,10 +90,14 @@ export async function onRequestPost(context) {
   if (mode === "edit" && !info.edit) {
     return json({ error: { message: `${info.name} does not support image editing.` } }, 400);
   }
+  if (typeof info.selfCorrection === "boolean") payload.self_correction = info.selfCorrection;
 
   if (mode === "edit") {
     if (!Array.isArray(body.images) || !body.images.length) {
       return json({ error: { message: "Edit mode requires at least one image." } }, 400);
+    }
+    if (body.images.length > 5) {
+      return json({ error: { message: "Up to 5 reference images are supported." } }, 400);
     }
     payload.images = [];
     for (const [i, item] of body.images.entries()) {
@@ -80,38 +109,186 @@ export async function onRequestPost(context) {
     }
   }
 
+  const timeoutMs = positive(env.GENERATION_TIMEOUT_MS, DEFAULT_TIMEOUT_MS);
+  const streamAfterMs = Math.min(
+    positive(env.GENERATION_STREAM_AFTER_MS, DEFAULT_STREAM_AFTER_MS),
+    timeoutMs,
+  );
+  const state = { timedOut: false };
+  const abort = new AbortController();
+  const deadline = setTimeout(() => {
+    state.timedOut = true;
+    abort.abort();
+  }, timeoutMs);
+
+  const upstreamPromise = fetch(`${UPSTREAM}/${mode === "edit" ? "edits" : "generations"}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.SENSENOVA_API_KEY}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+    signal: abort.signal,
+  });
+
+  let slowTimer;
+  const slow = new Promise((resolve) => {
+    slowTimer = setTimeout(() => resolve(null), streamAfterMs);
+  });
+
   let upstream;
   try {
-    upstream = await fetch(`${UPSTREAM}/${mode === "edit" ? "edits" : "generations"}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${env.SENSENOVA_API_KEY}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    });
+    upstream = await Promise.race([upstreamPromise, slow]);
   } catch (err) {
-    return json({ error: { message: `Could not reach SenseNova: ${err.message}` } }, 502);
+    clearTimeout(deadline);
+    clearTimeout(slowTimer);
+    const message = state.timedOut
+      ? `SenseNova did not finish within ${Math.max(1, Math.round(timeoutMs / 60000))} minute(s).`
+      : `Could not reach SenseNova: ${err.message}`;
+    return json({ error: { message } }, 502);
   }
 
-  const text = await upstream.text();
-  if (!upstream.ok) {
-    let message = `SenseNova returned HTTP ${upstream.status}.`;
-    try {
-      message = JSON.parse(text)?.error?.message || message;
-    } catch { /* non-JSON error body */ }
-    return json({ error: { message, code: upstream.status } }, upstream.status === 429 ? 429 : 502);
+  if (upstream) {
+    clearTimeout(slowTimer);
+    if (!upstream.ok) {
+      clearTimeout(deadline);
+      const text = await upstream.text();
+      const message = upstreamErrorMessage(text, upstream.status);
+      return json({ error: { message, code: upstream.status } }, upstream.status === 429 ? 429 : 502);
+    }
+    await bumpQuota(env, role);
+    return streamBody(upstream, deadline);
   }
 
-  let data;
+  /* The job is taking longer than the proxy read timeout window: commit to a
+   * streaming 200 now, then heartbeat until the upstream answers. */
+  return new Response(keepAliveStream(upstreamPromise, {
+    abort, deadline, state, env, role, timeoutMs,
+  }), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Accel-Buffering": "no",
+    },
+  });
+}
+
+async function bumpQuota(env, role) {
   try {
-    data = JSON.parse(text);
-  } catch {
-    return json({ error: { message: "SenseNova returned a non-JSON response." } }, 502);
-  }
-  if (data?.data?.[0]?.b64_json || data?.data?.[0]?.url) {
     await bumpGlobal(env); // shared budget for the header pill
     if (role === "demo") await bumpDemo(env);
-  }
-  return json(data);
+  } catch { /* counters are best effort */ }
+}
+
+/* Stream a resolved upstream response without buffering it in the Worker. */
+function streamBody(upstream, deadline) {
+  return new Response(new ReadableStream({
+    async start(controller) {
+      try {
+        if (!upstream.body) throw new Error("SenseNova returned an empty response body.");
+        const reader = upstream.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          controller.enqueue(value);
+        }
+        controller.close();
+      } catch (err) {
+        try { controller.error(err); } catch { /* already closed */ }
+      } finally {
+        clearTimeout(deadline);
+      }
+    },
+    cancel() {
+      clearTimeout(deadline);
+      try { upstream.body?.cancel().catch(() => {}); } catch { /* locked or gone */ }
+    },
+  }), {
+    status: 200,
+    headers: {
+      "Content-Type": upstream.headers.get("content-type") || "application/json",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+/* Slow path. Leading spaces are legal JSON whitespace, so the client can keep
+ * calling res.json(). Stop the heartbeat before the real body starts — a space
+ * in the middle of JSON would break it. */
+function keepAliveStream(upstreamPromise, { abort, deadline, state, env, role, timeoutMs }) {
+  const encoder = new TextEncoder();
+  let active = null;
+
+  return new ReadableStream({
+    async start(controller) {
+      let jsonStarted = false;
+      const send = (chunk) => {
+        try { controller.enqueue(chunk); return true; }
+        catch { return false; } // client went away
+      };
+      const sendText = (text) => send(encoder.encode(text));
+      const beat = setInterval(() => {
+        if (!jsonStarted) sendText(" ".repeat(64));
+      }, HEARTBEAT_MS);
+
+      /* A larger first chunk gives the edge something unambiguous to flush;
+       * whitespace is ignored by JSON.parse either way. */
+      if (!sendText(" ".repeat(1024))) {
+        clearInterval(beat);
+        clearTimeout(deadline);
+        abort.abort();
+        try { controller.close(); } catch { /* already closed */ }
+        return;
+      }
+
+      try {
+        const upstream = await upstreamPromise;
+        active = upstream;
+        clearInterval(beat); // no whitespace inside the JSON body
+
+        if (!upstream.ok) {
+          const text = await upstream.text(); // read first; jsonStarted stays false
+          jsonStarted = true;
+          sendText(JSON.stringify({
+            error: { message: upstreamErrorMessage(text, upstream.status), code: upstream.status },
+          }));
+        } else {
+          await bumpQuota(env, role);
+          if (!upstream.body) throw new Error("SenseNova returned an empty response body.");
+          const reader = upstream.body.getReader();
+          /* Read the first chunk before committing to JSON: if the body fails
+           * immediately, the catch below can still send a clean error object. */
+          const first = await reader.read();
+          if (first.done) throw new Error("SenseNova returned an empty response body.");
+          jsonStarted = true;
+          if (send(first.value)) {
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (!send(value)) break;
+            }
+          }
+        }
+        try { controller.close(); } catch { /* already closed */ }
+      } catch (err) {
+        clearInterval(beat);
+        const message = state.timedOut
+          ? `SenseNova did not finish within ${Math.max(1, Math.round(timeoutMs / 60000))} minute(s).`
+          : abort.signal.aborted
+            ? "Generation was canceled."
+            : `Could not reach SenseNova: ${err?.message || err}`;
+        if (!jsonStarted) sendText(JSON.stringify({ error: { message } }));
+        try { controller.close(); } catch { /* already closed */ }
+      } finally {
+        clearInterval(beat);
+        clearTimeout(deadline);
+      }
+    },
+    cancel() {
+      clearTimeout(deadline);
+      abort.abort();
+      try { active?.body?.cancel().catch(() => {}); } catch { /* locked or gone */ }
+    },
+  });
 }

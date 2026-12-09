@@ -67,6 +67,8 @@ function normalizeModel(id, raw, index, usedShorts) {
     desc: desc || note,
     note: note || desc,
     edit: m.edit === true,
+    /* null = leave the API default alone; true/false = send self_correction. */
+    selfCorrection: typeof m.selfCorrection === "boolean" ? m.selfCorrection : null,
     sizes,
     sizeMode,
     sizeRule: {
@@ -122,6 +124,7 @@ export function modelInfo(catalog, id) {
     desc: "",
     note: "",
     edit: false,
+    selfCorrection: null,
     sizes: ["auto"],
     sizeMode: "fixed",
     sizeRule: { ...DEFAULT_RULE },

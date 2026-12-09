@@ -328,6 +328,9 @@ async function run() {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
+    /* Long jobs are streamed as a 200 with heartbeats, so the real error can
+     * arrive inside an otherwise successful response. */
+    if (data?.error?.message) throw new Error(data.error.message);
 
     slot.remove();
     const items = data?.data || [];

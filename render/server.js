@@ -10,12 +10,15 @@
  */
 
 import { createServer } from "node:http";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { loadCatalog } from "./models.js";
 import { isSizeValid } from "../shared/catalog.js";
+import { upstreamErrorMessage } from "../shared/upstream.js";
 
 const ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)));
 const PUBLIC_DIR = join(ROOT, "..", "public");
@@ -24,6 +27,9 @@ const PORT = process.env.PORT || 8787;
 const KEY = process.env.SENSENOVA_API_KEY || "";
 const PASSWORD = process.env.LOGIN_PASSWORD || "";
 const SESSION_COOKIE = "nova_session";
+const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_STREAM_AFTER_MS = 60 * 1000;
+const HEARTBEAT_MS = 15 * 1000;
 
 const hmac = (pwd) => createHmac("sha256", String(pwd)).update("nova-session-v1").digest("hex");
 
@@ -51,10 +57,19 @@ const MIME = {
 };
 
 const sendJson = (res, status, obj, extraHeaders = {}) => {
+  if (res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(obj);
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(body), ...extraHeaders });
   res.end(body);
 };
+
+const positive = (value, fallback) => {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+
+const timeoutMessage = (ms) =>
+  `SenseNova did not finish within ${Math.max(1, Math.round(ms / 60000))} minute(s).`;
 
 const sessionCookie = (token, maxAge) =>
   `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`;
@@ -133,10 +148,14 @@ async function handleGenerate(req, res) {
   if (mode === "edit" && !info.edit) {
     return sendJson(res, 400, { error: { message: `${info.name} does not support image editing.` } });
   }
+  if (typeof info.selfCorrection === "boolean") payload.self_correction = info.selfCorrection;
 
   if (mode === "edit") {
     if (!Array.isArray(body.images) || !body.images.length) {
       return sendJson(res, 400, { error: { message: "Edit mode requires at least one image." } });
+    }
+    if (body.images.length > 5) {
+      return sendJson(res, 400, { error: { message: "Up to 5 reference images are supported." } });
     }
     payload.images = [];
     for (const [i, item] of body.images.entries()) {
@@ -148,25 +167,133 @@ async function handleGenerate(req, res) {
     }
   }
 
+  const timeoutMs = positive(process.env.GENERATION_TIMEOUT_MS, DEFAULT_TIMEOUT_MS);
+  const streamAfterMs = Math.min(
+    positive(process.env.GENERATION_STREAM_AFTER_MS, DEFAULT_STREAM_AFTER_MS),
+    timeoutMs,
+  );
+  const state = { timedOut: false };
+  const abort = new AbortController();
+  const deadline = setTimeout(() => {
+    state.timedOut = true;
+    abort.abort();
+  }, timeoutMs);
+  res.on("close", () => {
+    if (!res.writableEnded) abort.abort();
+  });
+
+  const upstreamPromise = fetch(`${UPSTREAM}/${mode === "edit" ? "edits" : "generations"}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${KEY}`, "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal: abort.signal,
+  });
+
+  let slowTimer;
+  const slow = new Promise((resolve) => {
+    slowTimer = setTimeout(() => resolve(null), streamAfterMs);
+  });
+
   let upstream;
   try {
-    upstream = await fetch(`${UPSTREAM}/${mode === "edit" ? "edits" : "generations"}`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    upstream = await Promise.race([upstreamPromise, slow]);
   } catch (e) {
-    return sendJson(res, 502, { error: { message: `Could not reach SenseNova: ${e.message}` } });
+    clearTimeout(deadline);
+    clearTimeout(slowTimer);
+    return sendJson(res, 502, {
+      error: { message: state.timedOut ? timeoutMessage(timeoutMs) : `Could not reach SenseNova: ${e.message}` },
+    });
   }
 
-  const text = await upstream.text();
-  if (!upstream.ok) {
-    let message = `SenseNova returned HTTP ${upstream.status}.`;
-    try { message = JSON.parse(text)?.error?.message || message; } catch {}
-    return sendJson(res, upstream.status === 429 ? 429 : 502, { error: { message, code: upstream.status } });
+  if (upstream) {
+    clearTimeout(slowTimer);
+    if (!upstream.ok) {
+      clearTimeout(deadline);
+      const text = await upstream.text();
+      return sendJson(res, upstream.status === 429 ? 429 : 502, {
+        error: { message: upstreamErrorMessage(text, upstream.status), code: upstream.status },
+      });
+    }
+    if (res.destroyed) {
+      clearTimeout(deadline);
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": upstream.headers.get("content-type") || "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    await pipeUpstream(upstream, res, deadline);
+    return;
   }
-  try { sendJson(res, 200, JSON.parse(text)); }
-  catch { sendJson(res, 502, { error: { message: "SenseNova returned a non-JSON response." } }); }
+
+  /* Same 125 s proxy workaround as the Cloudflare function: commit to a
+   * streaming 200 and keep it alive until SenseNova answers. */
+  if (res.destroyed) {
+    clearTimeout(deadline);
+    return;
+  }
+  res.writeHead(200, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Accel-Buffering": "no",
+  });
+  if (!res.destroyed) res.write(" ");
+
+  let jsonStarted = false;
+  const beat = setInterval(() => {
+    if (!jsonStarted && !res.destroyed) res.write(" ");
+  }, HEARTBEAT_MS);
+
+  try {
+    const up = await upstreamPromise;
+    clearInterval(beat);
+    if (!up.ok) {
+      const text = await up.text();
+      jsonStarted = true;
+      if (!res.destroyed) {
+        res.end(JSON.stringify({
+          error: { message: upstreamErrorMessage(text, up.status), code: up.status },
+        }));
+      }
+    } else {
+      if (!up.body) throw new Error("SenseNova returned an empty response body.");
+      jsonStarted = true;
+      await pipeUpstream(up, res, deadline);
+    }
+  } catch (e) {
+    clearInterval(beat);
+    if (!jsonStarted) {
+      const message = state.timedOut
+        ? timeoutMessage(timeoutMs)
+        : abort.signal.aborted
+          ? "Generation was canceled."
+          : `Could not reach SenseNova: ${e.message}`;
+      if (!res.destroyed) res.end(JSON.stringify({ error: { message } }));
+    } else {
+      res.destroy();
+    }
+  } finally {
+    clearInterval(beat);
+    clearTimeout(deadline);
+  }
+}
+
+/* Stream the upstream body to the client without buffering it. pipeline()
+ * handles backpressure and ends the response. */
+async function pipeUpstream(upstream, res, deadline) {
+  try {
+    if (!upstream.body) throw new Error("SenseNova returned an empty response body.");
+    await pipeline(Readable.fromWeb(upstream.body), res);
+  } catch (e) {
+    if (res.destroyed) return;
+    if (!res.headersSent) {
+      sendJson(res, 502, { error: { message: e.message } });
+      return;
+    }
+    if (!res.writableEnded) res.destroy(e);
+  } finally {
+    clearTimeout(deadline);
+  }
 }
 
 async function handleProxyImage(req, res, url) {

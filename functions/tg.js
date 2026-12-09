@@ -14,6 +14,7 @@
 import { log } from "./_shared/log.js";
 import { bumpGlobal } from "./_shared/quota.js";
 import { readCatalog } from "./_shared/models.js";
+import { upstreamErrorMessage } from "../shared/upstream.js";
 import {
   defaultsFor, editModelId, helpTags, isSizeValid, modelIdByShort, modelInfo,
 } from "../shared/catalog.js";
@@ -385,13 +386,13 @@ async function runImageJob(env, chatId, { endpoint, label, payload }, cat) {
         response_format: "b64_json",
         watermark: s.watermark,
         prompt_extend: s.prompt_extend,
+        ...(typeof modelInfo(cat, s.model).selfCorrection === "boolean" ? { self_correction: modelInfo(cat, s.model).selfCorrection } : {}),
         ...(images ? { images } : {}),
       }),
     });
     const bodyText = await res.text();
     if (!res.ok) {
-      let message = `HTTP ${res.status}`;
-      try { message = JSON.parse(bodyText)?.error?.message || message; } catch {}
+      const message = upstreamErrorMessage(bodyText, res.status);
       log(env, chatId, "upstream-err", `${res.status}: ${message}`);
       throw new Error(message);
     }
