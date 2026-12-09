@@ -13,6 +13,16 @@
       "sizeMode": "flex",
       "sizeRule": { "step": 32, "min": 512, "max": 4096, "maxRatio": 3 }
     },
+    "sensenova-u1.6-lite": {
+      "name": "U1.6 Lite",
+      "short": "u16",
+      "desc": "Newer generation & instruction-based editing",
+      "note": "generation + editing",
+      "edit": true,
+      "sizes": ["auto", "2048x2048", "2720x1536", "1536x2720", "1664x2496", "2496x1664", "1024x1024", "4096x4096"],
+      "sizeMode": "flex",
+      "sizeRule": { "step": 32, "min": 512, "max": 4096, "maxRatio": 3 }
+    },
     "sensenova-u1-fast": {
       "name": "U1 Fast",
       "short": "fast",

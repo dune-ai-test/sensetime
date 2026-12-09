@@ -38,9 +38,9 @@ app/
 
 ## What it supports (from the SenseNova docs)
 
-- **Text→Image** — by default `sensenova-u1.5-lite` (generation + editing) and
-  `sensenova-u1-fast` (infographics, generation only). The list is runtime
-  data, not code — see "Updating models" below.
+- **Text→Image** — by default `sensenova-u1.5-lite`, `sensenova-u1.6-lite`
+  (generation + editing) and `sensenova-u1-fast` (infographics, generation
+  only). The list is runtime data, not code — see "Updating models" below.
 - **Image editing** — upload one or more images (they're sent as
   `data:image/*;base64` URIs) plus an instruction prompt; any catalog model
   with `"edit": true` (U1.5 Lite by default).
