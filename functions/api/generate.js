@@ -245,10 +245,10 @@ function keepAliveStream(upstreamPromise, { abort, deadline, state, env, role, t
       try {
         const upstream = await upstreamPromise;
         active = upstream;
-        clearInterval(beat); // no whitespace inside the JSON body
 
         if (!upstream.ok) {
-          const text = await upstream.text(); // read first; jsonStarted stays false
+          const text = await upstream.text(); // read before switching to JSON
+          clearInterval(beat);
           jsonStarted = true;
           sendText(JSON.stringify({
             error: { message: upstreamErrorMessage(text, upstream.status), code: upstream.status },
@@ -261,6 +261,7 @@ function keepAliveStream(upstreamPromise, { abort, deadline, state, env, role, t
            * immediately, the catch below can still send a clean error object. */
           const first = await reader.read();
           if (first.done) throw new Error("SenseNova returned an empty response body.");
+          clearInterval(beat); // no whitespace inside the JSON body
           jsonStarted = true;
           if (send(first.value)) {
             for (;;) {
