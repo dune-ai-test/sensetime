@@ -3,9 +3,10 @@
  *   POST /login            -> verify shared password, set session cookie
  *   POST /logout           -> clear cookie
  *   GET  /me               -> { signedIn }
+ *   GET  /api/models       -> runtime model catalog                     (auth required)
  *   POST /api/generate     -> SenseNova /v1/images/{generations|edits}  (auth required)
  *   GET  /api/proxy-image  -> safe passthrough of sensenova CDN images   (auth required)
- * Env: SENSENOVA_API_KEY, LOGIN_PASSWORD. Zero npm dependencies.
+ * Env: SENSENOVA_API_KEY, LOGIN_PASSWORD, optional MODELS_JSON. Zero npm dependencies.
  */
 
 import { createServer } from "node:http";
@@ -13,6 +14,8 @@ import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { loadCatalog } from "./models.js";
+import { isSizeValid } from "../shared/catalog.js";
 
 const ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)));
 const PUBLIC_DIR = join(ROOT, "..", "public");
@@ -82,6 +85,18 @@ const readJsonBody = (req) =>
     req.on("error", reject);
   });
 
+async function handleModels(res) {
+  const catalog = await loadCatalog();
+  if (!catalog) {
+    return sendJson(res, 500, { error: { message: "Model catalog is missing (public/models.json or MODELS_JSON)." } });
+  }
+  return sendJson(res, 200, {
+    ...catalog,
+    source: process.env.MODELS_JSON ? "env" : "file",
+    suggestions: [],
+  }, { "Cache-Control": "no-store" });
+}
+
 async function handleGenerate(req, res) {
   if (!KEY) return sendJson(res, 500, { error: { message: "Server is missing the SENSENOVA_API_KEY environment variable." } });
 
@@ -103,6 +118,21 @@ async function handleGenerate(req, res) {
 
   if (!payload.model) return sendJson(res, 400, { error: { message: "model is required." } });
   if (!payload.prompt.trim()) return sendJson(res, 400, { error: { message: "prompt is required." } });
+
+  const catalog = await loadCatalog();
+  if (!catalog) {
+    return sendJson(res, 500, { error: { message: "Model catalog is unavailable (public/models.json or MODELS_JSON)." } });
+  }
+  const info = catalog.models[payload.model];
+  if (!info) {
+    return sendJson(res, 400, { error: { message: `Unknown model "${payload.model}". Add it to the model catalog first.` } });
+  }
+  if (!isSizeValid(catalog, payload.model, payload.size)) {
+    return sendJson(res, 400, { error: { message: `Size ${payload.size} is not valid for ${info.name}.` } });
+  }
+  if (mode === "edit" && !info.edit) {
+    return sendJson(res, 400, { error: { message: `${info.name} does not support image editing.` } });
+  }
 
   if (mode === "edit") {
     if (!Array.isArray(body.images) || !body.images.length) {
@@ -196,6 +226,7 @@ createServer(async (req, res) => {
 
   if (p.startsWith("/api/")) {
     if (!sessionOk(req)) return sendJson(res, 401, { error: { message: "Not signed in.", code: 401 } });
+    if (p === "/api/models" && req.method === "GET") return handleModels(res);
     if (p === "/api/generate" && req.method === "POST") return handleGenerate(req, res);
     if (p === "/api/proxy-image" && req.method === "GET") return handleProxyImage(req, res, url);
     return sendJson(res, 404, { error: { message: "Unknown API route." } });

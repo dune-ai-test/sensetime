@@ -1,23 +1,27 @@
 /* Nova Studio — frontend. Talks only to same-origin routes:
- *   POST /login  POST /logout  GET /me  POST /api/generate  GET /api/proxy-image
+ *   POST /login  POST /logout  GET /me  GET /api/models  POST /api/generate
+ *   GET /api/proxy-image
+ *
+ * The model catalog is loaded at runtime from /api/models, so adding or
+ * removing a model is a config edit (KV key "models.json") — not a code edit.
  */
 
-const MODELS = {
-  "sensenova-u1.5-lite": {
-    name: "U1.5 Lite",
-    desc: "Generation & instruction-based editing",
-    tag: "Edit",
-    edit: true,
-    sizes: ["auto", "2048x2048", "2720x1536", "1536x2720", "1664x2496", "2496x1664", "1024x1024", "4096x4096"],
-  },
-  "sensenova-u1-fast": {
-    name: "U1 Fast",
-    desc: "Infographics — text-to-image only",
-    tag: "2K",
+let CATALOG = null;
+
+const models = () => CATALOG?.models || {};
+
+function modelInfo(id) {
+  const hit = models()[id];
+  if (hit) return hit;
+  return {
+    name: String(id || "unknown"),
+    short: String(id || "model").replace(/^sensenova-/, ""),
+    desc: "",
+    note: "",
     edit: false,
-    sizes: ["auto", "2048x2048", "2752x1536", "3072x1376"],
-  },
-};
+    sizes: ["auto"],
+  };
+}
 
 const $ = (id) => document.getElementById(id);
 const el = {
@@ -35,8 +39,8 @@ const el = {
 };
 
 let mode = "generate";
-let model = Object.keys(MODELS)[0];
-let size = MODELS[model].sizes[0];
+let model = "";
+let size = "auto";
 let sources = []; // { name, dataUrl }
 let imgCount = 0;
 let busy = false;
@@ -79,14 +83,58 @@ function revealForm() {
   setTimeout(() => el.password.focus(), 50);
 }
 
-function enterStudio() {
+async function enterStudio() {
   el.login.classList.add("hidden");
   el.signOut.hidden = false;
   el.loginErr.textContent = "";
   el.password.value = "";
   el.loginForm.hidden = true;
   el.loginLoading.hidden = false; // ready state for a future session check
+  await loadCatalog();
   refreshQuota();
+}
+
+/* Runtime model catalog (KV-backed). A new model appears everywhere after
+ * the "models.json" value is updated — no redeploy of this file. */
+async function loadCatalog() {
+  el.modelList.textContent = "Loading models…";
+  el.sizeChips.innerHTML = "";
+  el.go.disabled = true;
+  try {
+    const res = await api("/api/models");
+    const data = await res.json().catch(() => ({}));
+    const ids = Object.keys(data?.models || {});
+    if (!res.ok || !ids.length) {
+      throw new Error(data?.error?.message || "Could not load the model catalog.");
+    }
+    CATALOG = data;
+    model = models()[data.default] ? data.default : ids[0];
+    size = modelInfo(model).sizes[0] || "auto";
+    el.tabEdit.disabled = !modelInfo(model).edit;
+    renderModels();
+    renderSizes();
+    el.go.disabled = false;
+    suggestNewModels(data.suggestions);
+  } catch (err) {
+    el.modelList.innerHTML = "";
+    setHint(err.message, "err");
+    toast(err.message, "err");
+  }
+}
+
+/* SenseNova's /v1/models list, surfaced once per set of unknown ids. */
+function suggestNewModels(list) {
+  if (!Array.isArray(list) || !list.length) return;
+  const key = list.join(",");
+  try {
+    if (localStorage.getItem("nova.suggested") === key) return;
+    localStorage.setItem("nova.suggested", key);
+  } catch { /* private mode: still show it */ }
+  toast(
+    `SenseNova lists ${list.length} model${list.length > 1 ? "s" : ""} not in your catalog: ${list.join(", ")}. Add them to the models.json KV value.`,
+    "",
+    9000,
+  );
 }
 
 /* Live budget pill: usage across site + bot in the rolling 5 h window. */
@@ -122,7 +170,7 @@ el.loginForm.addEventListener("submit", async (e) => {
       el.loginCard.classList.add("shake");
       return;
     }
-    enterStudio();
+    await enterStudio();
   } catch (err) {
     el.loginErr.textContent = String(err.message || err);
   } finally {
@@ -141,14 +189,18 @@ el.signOut.addEventListener("click", async () => {
 
 function renderModels() {
   el.modelList.innerHTML = "";
-  for (const [id, m] of Object.entries(MODELS)) {
+  for (const [id, m] of Object.entries(models())) {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "model-row" + (id === model ? " sel" : "");
-    b.innerHTML = `<b>${m.name}</b><span>${m.desc}</span>`;
+    const name = document.createElement("b");
+    name.textContent = m.name;
+    const desc = document.createElement("span");
+    desc.textContent = m.desc || m.note || "";
+    b.append(name, desc);
     b.addEventListener("click", () => {
       model = id;
-      size = MODELS[id].sizes[0];
+      size = modelInfo(id).sizes[0] || "auto";
       if (!m.edit && mode === "edit") setMode("generate");
       renderModels();
       renderSizes();
@@ -160,7 +212,7 @@ function renderModels() {
 
 function renderSizes() {
   el.sizeChips.innerHTML = "";
-  for (const s of MODELS[model].sizes) {
+  for (const s of modelInfo(model).sizes) {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "chip" + (s === size ? " on" : "");
@@ -238,6 +290,8 @@ el.dropzone.addEventListener("drop", (e) => {
 
 async function run() {
   if (busy) return;
+  if (!CATALOG) { setHint("Models are still loading — try again in a moment.", "err"); return; }
+  if (mode === "edit" && !modelInfo(model).edit) { setHint("This model does not support editing.", "err"); return; }
   const prompt = el.prompt.value.trim();
   if (!prompt) { setHint("Enter a prompt first.", "err"); return; }
   if (mode === "edit" && !sources.length) { setHint("Add at least one source image.", "err"); return; }
@@ -344,7 +398,7 @@ function addTile(src, req) {
   reuse.addEventListener("click", () => { el.prompt.value = req.prompt; el.prompt.focus(); });
 
   actions.append(dl, tgBtn, reuse);
-  if (MODELS[req.model].edit) {
+  if (modelInfo(req.model).edit) {
     const use = mkBtn("use as source");
     use.addEventListener("click", async () => {
       sources.push({ name: "gallery image", dataUrl: await toDataUrl(src) });
@@ -366,9 +420,22 @@ function addTile(src, req) {
   p.title = req.prompt;
   const meta = document.createElement("div");
   meta.className = "tile-meta";
-  meta.innerHTML = `<span class="m">${MODELS[req.model].name}</span><span class="m">${req.size}</span>` +
-    (req.mode === "edit" ? `<span class="m">edit</span>` : "") +
-    `<time>${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>`;
+  const metaModel = document.createElement("span");
+  metaModel.className = "m";
+  metaModel.textContent = modelInfo(req.model).name;
+  const metaSize = document.createElement("span");
+  metaSize.className = "m";
+  metaSize.textContent = req.size;
+  const metaTime = document.createElement("time");
+  metaTime.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  meta.append(metaModel, metaSize);
+  if (req.mode === "edit") {
+    const metaEdit = document.createElement("span");
+    metaEdit.className = "m";
+    metaEdit.textContent = "edit";
+    meta.append(metaEdit);
+  }
+  meta.append(metaTime);
   foot.append(p, meta);
 
   if (el.autoTg.checked) scheduleAutoSend(tgBtn, src, req);
@@ -398,14 +465,14 @@ async function toDataUrl(src) {
 
 function tgCaption(req) {
   const tags = [
-    req.model === "sensenova-u1-fast" ? "[fast]" : "[lite]",
+    `[${modelInfo(req.model).short}]`,
     `[${req.size}]`,
     `[${req.output_format}]`,
     req.watermark ? "[watermark]" : "",
     req.prompt_extend ? "" : "[noextend]",
     req.mode === "edit" ? "[edit]" : "",
   ].join("");
-  return `${req.prompt}\n${tags} ${req.model.replace("sensenova-", "")}`;
+  return `${req.prompt}\n${tags} ${req.model.replace(/^sensenova-/, "")}`;
 }
 
 async function sendToTg(btn, src, req) {
@@ -485,8 +552,6 @@ addEventListener("keydown", (e) => { if (e.key === "Escape") el.lightbox.classLi
 /* ---------- init ---------- */
 
 (async function init() {
-  renderModels();
-  renderSizes();
   setMode("generate");
   try {
     el.autoTg.checked = localStorage.getItem("nova.autoTg") === "1";
@@ -498,7 +563,7 @@ addEventListener("keydown", (e) => { if (e.key === "Escape") el.lightbox.classLi
   try {
     const res = await fetch("/me", { credentials: "same-origin" });
     const data = await res.json().catch(() => ({}));
-    if (data?.signedIn) enterStudio();
+    if (data?.signedIn) await enterStudio();
     else showLogin();
   } catch {
     showLogin(); // can't reach the server; make them sign in anyway

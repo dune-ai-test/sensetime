@@ -8,6 +8,7 @@
  *
  * Start:  node render/bot.js
  * Env:    TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_IDS, SENSENOVA_API_KEY, PORT
+ *         optional MODELS_JSON (catalog override; else public/models.json)
  *
  * The HTTP server only exists to answer Render's keep-alive pings (free
  * tier sleeps without incoming requests) — the real work is the poll loop.
@@ -15,6 +16,10 @@
 
 import { createServer } from "node:http";
 import { readFile, writeFile } from "node:fs/promises";
+import { loadCatalog } from "./models.js";
+import {
+  defaultsFor, editModelId, helpTags, isSizeValid, modelIdByShort, modelInfo,
+} from "../shared/catalog.js";
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
 const KEY = process.env.SENSENOVA_API_KEY || "";
@@ -23,40 +28,22 @@ const PORT = process.env.PORT || 10000;
 const UPSTREAM = "https://token.sensenova.ai/v1/images";
 const OFFSET_FILE = new URL("./.offset.json", import.meta.url);
 
-/* ---------- model/size knowledge (mirrors the web + webhook bot) ---------- */
+/* ---------- settings (catalog is data, not code) ---------- */
 
-const MODELS = {
-  "sensenova-u1.5-lite": { short: "lite", name: "U1.5 Lite", note: "generation + editing" },
-  "sensenova-u1-fast": { short: "fast", name: "U1 Fast", note: "infographics, gen only" },
-};
-
-const SIZE_RULES = {
-  "sensenova-u1.5-lite": {
-    presets: ["auto", "2048x2048", "1024x1024", "2720x1536", "1536x2720", "1664x2496", "4096x4096"],
-    check: (w, h) => w % 32 === 0 && h % 32 === 0 && w >= 512 && h >= 512 && w <= 4096 && h <= 4096 && w / h <= 3 && h / w <= 3,
-  },
-  "sensenova-u1-fast": {
-    presets: ["auto", "2048x2048", "2752x1536", "3072x1376"],
-    check: null,
-  },
-};
-
-const DEFAULTS = () => ({
-  model: "sensenova-u1.5-lite",
-  size: "auto",
-  output_format: "png",
-  watermark: false,
-  prompt_extend: true,
-});
-
-/* Persistent for the life of the process — reliable unlike Pages isolates. */
 const CHATS = new Map();
-const settingsFor = (chatId) => {
-  if (!CHATS.has(chatId)) CHATS.set(chatId, DEFAULTS());
-  return CHATS.get(chatId);
+
+function sanitizeSettings(s, cat) {
+  if (!cat.models[s.model]) s.model = cat.default;
+  if (!isSizeValid(cat, s.model, s.size)) s.size = "auto";
+  return s;
+}
+
+const settingsFor = (chatId, cat) => {
+  if (!CHATS.has(chatId)) CHATS.set(chatId, defaultsFor(cat));
+  return sanitizeSettings(CHATS.get(chatId), cat);
 };
 
-const HELP = `Nova Studio — SenseNova image bot
+const helpText = (cat) => `Nova Studio — SenseNova image bot
 
 Send any text and you get an image back — no time limits now, 4K included.
 
@@ -70,8 +57,8 @@ Commands (each opens a button menu):
   /id      your numeric id
 
 Per-message tags also work:
-  [fast] [lite] [2048x2048] [jpeg] [png] [watermark] [noextend]
-e.g.  [1664x2496] poster for a jazz night, art-deco style
+  ${helpTags(cat)} [2048x2048] [jpeg] [png] [watermark] [noextend]
+e.g.  [${modelInfo(cat, cat.default).short}][1664x2496] poster for a jazz night, art-deco style
 
 Edit a photo: reply to any photo with an instruction, e.g. "make it snow".`;
 
@@ -127,7 +114,8 @@ async function downloadTelegramFile(fileId) {
 /* ---------- update dispatch (mirrors functions/tg.js) ---------- */
 
 async function handleUpdate(update) {
-  if (update.callback_query) return handleCallback(update.callback_query);
+  const cat = await loadCatalog();
+  if (update.callback_query) return handleCallback(update.callback_query, cat);
   const msg = update.message || update.channel_post;
   if (!msg?.chat) return;
 
@@ -135,97 +123,105 @@ async function handleUpdate(update) {
   const userId = msg.from?.id ?? 0;
   const text = (msg.text || "").trim();
 
-  if (/^\/(start|help)/.test(text)) return send(chatId, HELP);
   if (text.startsWith("/id")) return send(chatId, `Your Telegram id: ${userId}\n(chat id: ${chatId})`);
+  if (!cat) return send(chatId, "Model catalog unavailable — add public/models.json or set MODELS_JSON.");
+
+  if (/^\/(start|help)/.test(text)) return send(chatId, helpText(cat));
 
   if (!ALLOWED.length) return send(chatId, `No allowlist configured (TELEGRAM_ALLOWED_IDS). Your id is ${userId}.`);
   if (!ALLOWED.includes(String(userId))) return send(chatId, `Not authorized. Your id (${userId}) is not in the allowlist.`);
   if (!KEY) return send(chatId, "Server is missing SENSENOVA_API_KEY.");
 
-  if (text.startsWith("/")) return handleCommand(chatId, text);
+  if (text.startsWith("/")) return handleCommand(chatId, text, cat);
 
   const { tokens, rest } = parseTags(text);
   const replyPhoto = msg.reply_to_message?.photo;
   if (replyPhoto?.length) {
-    await doEdit(chatId, replyPhoto, rest || "improve this image", tokens);
+    await doEdit(chatId, replyPhoto, rest || "improve this image", tokens, cat);
   } else if (rest) {
-    await doGenerate(chatId, rest, tokens);
+    await doGenerate(chatId, rest, tokens, cat);
   } else {
     await send(chatId, "Send a prompt (see /start for options).");
   }
 }
 
-async function handleCommand(chatId, text) {
+async function handleCommand(chatId, text, cat) {
   const [cmd, arg = ""] = text.split(/\s+/);
-  const s = settingsFor(chatId);
+  const s = settingsFor(chatId, cat);
   switch (cmd.split("@")[0]) {
     case "/model":
-      return send(chatId, menuText("model", s), keyboard("model", s));
+      return send(chatId, menuText("model", s, cat), keyboard("model", s, cat));
     case "/size":
       if (arg) {
         const size = arg.toLowerCase();
-        const r = SIZE_RULES[s.model];
-        const m = size.match(/^(\d{3,4})x(\d{3,4})$/);
-        const valid = r.presets.includes(size) || (m && r.check && r.check(+m[1], +m[2]));
-        if (!valid) return send(chatId, `⚠️ ${size} is not valid for ${MODELS[s.model].name}.`);
+        if (!/^(\d{3,4})x(\d{3,4})$/i.test(size) || !isSizeValid(cat, s.model, size)) {
+          return send(chatId, `⚠️ ${size} is not valid for ${modelInfo(cat, s.model).name}.`);
+        }
         s.size = size;
         return send(chatId, `Size set to ${size}.`);
       }
-      return send(chatId, menuText("size", s), keyboard("size", s));
+      return send(chatId, menuText("size", s, cat), keyboard("size", s, cat));
     case "/format":
-      return send(chatId, menuText("format", s), keyboard("format", s));
+      return send(chatId, menuText("format", s, cat), keyboard("format", s, cat));
     case "/options":
-      return send(chatId, menuText("opt", s), keyboard("opt", s));
+      return send(chatId, menuText("opt", s, cat), keyboard("opt", s, cat));
     case "/settings":
-      return send(chatId, `Current settings:\n${summary(s)}`);
+      return send(chatId, `Current settings:\n${summary(s, cat)}`);
     case "/reset":
-      CHATS.set(chatId, DEFAULTS());
-      return send(chatId, "Defaults restored (U1.5 Lite · auto · png · no watermark · rewrite on).");
+      CHATS.set(chatId, defaultsFor(cat));
+      return send(chatId, `Defaults restored (${modelInfo(cat, cat.default).name} · auto · png · no watermark · rewrite on).`);
     default:
       return send(chatId, "Unknown command. Try /start");
   }
 }
 
-async function handleCallback(cb) {
+async function handleCallback(cb, cat) {
   const chatId = cb.message?.chat?.id;
   const userId = cb.from?.id ?? 0;
   const answer = (text) => tg("answerCallbackQuery", { callback_query_id: cb.id, ...(text ? { text } : {}) });
   if (!chatId) return answer();
+  if (!cat) return answer("Model catalog unavailable — check models.json.");
   if (!ALLOWED.includes(String(userId))) return answer("Not authorized");
 
   const [kind, key, value] = (cb.data || "").split(":");
-  const s = settingsFor(chatId);
-  if (kind === "menu") { await renderMenu(cb, key || "model", s); return answer(); }
+  const s = settingsFor(chatId, cat);
+  if (kind === "menu") { await renderMenu(cb, key || "model", s, cat); return answer(); }
   if (kind === "set") {
     if (key === "model") {
-      s.model = value === "fast" ? "sensenova-u1-fast" : "sensenova-u1.5-lite";
-      if (!SIZE_RULES[s.model].presets.includes(s.size)) s.size = "auto";
+      const id = modelIdByShort(cat, value);
+      if (id) s.model = id;
+      if (!isSizeValid(cat, s.model, s.size)) s.size = "auto";
     } else if (key === "size") s.size = value;
     else if (key === "format") s.output_format = value;
   } else if (kind === "toggle") {
     if (key === "watermark") s.watermark = !s.watermark;
     if (key === "extend") s.prompt_extend = !s.prompt_extend;
   } else if (kind === "reset") {
-    CHATS.set(chatId, DEFAULTS());
+    CHATS.set(chatId, defaultsFor(cat));
   } else return answer();
 
   const menu = { model: "model", size: "size", format: "format", watermark: "opt", extend: "opt" }[key] || "opt";
-  await Promise.all([renderMenu(cb, menu, settingsFor(chatId)), answer(labelValue(settingsFor(chatId), key))]);
+  const cur = settingsFor(chatId, cat);
+  await Promise.all([renderMenu(cb, menu, cur, cat), answer(labelValue(cur, key, cat))]);
 }
 
 /* ---------- menus ---------- */
 
-function keyboard(menu, s) {
+function keyboard(menu, s, cat) {
   const on = (v) => (v ? "✓ " : "");
   const rows = [];
   if (menu === "model") {
-    rows.push(Object.keys(MODELS).map((id) => ({
-      text: `${on(s.model === id)}${MODELS[id].name} — ${MODELS[id].note}`,
-      callback_data: `set:model:${MODELS[id].short}`,
-    })));
+    const entries = Object.entries(cat.models);
+    for (let i = 0; i < entries.length; i += 2) {
+      rows.push(entries.slice(i, i + 2).map(([id, m]) => ({
+        text: `${on(s.model === id)}${m.name} — ${m.note || m.desc}`,
+        callback_data: `set:model:${m.short}`,
+      })));
+    }
   } else if (menu === "size") {
-    for (let i = 0; i < SIZE_RULES[s.model].presets.length; i += 3) {
-      rows.push(SIZE_RULES[s.model].presets.slice(i, i + 3).map((sz) => ({
+    const sizes = modelInfo(cat, s.model).sizes;
+    for (let i = 0; i < sizes.length; i += 3) {
+      rows.push(sizes.slice(i, i + 3).map((sz) => ({
         text: `${on(s.size === sz)}${sz === "auto" ? "Auto" : sz}`,
         callback_data: `set:size:${sz}`,
       })));
@@ -245,27 +241,31 @@ function keyboard(menu, s) {
   return { inline_keyboard: rows };
 }
 
-function menuText(menu, s) {
-  if (menu === "model") return `Model (editing always uses U1.5 Lite):\n${summary(s)}`;
-  if (menu === "size") return `Size for ${MODELS[s.model].name}:\nAuto lets the model pick. One-off: /size WxH`;
-  if (menu === "format") return `Output format:\n${summary(s)}`;
-  return `Options:\n${summary(s)}`;
+function menuText(menu, s, cat) {
+  if (menu === "model") {
+    const editId = editModelId(cat);
+    const editName = editId ? modelInfo(cat, editId).name : "not supported";
+    return `Model (editing uses ${editName}):\n${summary(s, cat)}`;
+  }
+  if (menu === "size") return `Size for ${modelInfo(cat, s.model).name}:\nAuto lets the model pick. One-off: /size WxH`;
+  if (menu === "format") return `Output format:\n${summary(s, cat)}`;
+  return `Options:\n${summary(s, cat)}`;
 }
 
-async function renderMenu(cb, menu, s) {
+async function renderMenu(cb, menu, s, cat) {
   await tg("editMessageText", {
     chat_id: cb.message.chat.id,
     message_id: cb.message.message_id,
-    text: menuText(menu, s),
-    reply_markup: JSON.stringify(keyboard(menu, s)),
+    text: menuText(menu, s, cat),
+    reply_markup: JSON.stringify(keyboard(menu, s, cat)),
   });
 }
 
-const labelValue = (s, key) =>
-  ({ model: `Model: ${MODELS[s.model].name}`, size: `Size: ${s.size}`, format: `Format: ${s.output_format.toUpperCase()}`, watermark: `Watermark: ${s.watermark ? "ON" : "OFF"}`, extend: `Rewrite: ${s.prompt_extend ? "ON" : "OFF"}` }[key] || "ok");
+const labelValue = (s, key, cat) =>
+  ({ model: `Model: ${modelInfo(cat, s.model).name}`, size: `Size: ${s.size}`, format: `Format: ${s.output_format.toUpperCase()}`, watermark: `Watermark: ${s.watermark ? "ON" : "OFF"}`, extend: `Rewrite: ${s.prompt_extend ? "ON" : "OFF"}` }[key] || "ok");
 
-const summary = (s) =>
-  `Model: ${MODELS[s.model].name}\nSize: ${s.size}\nFormat: ${s.output_format.toUpperCase()}\nWatermark: ${s.watermark ? "ON" : "OFF"} · Rewrite: ${s.prompt_extend ? "ON" : "OFF"}`;
+const summary = (s, cat) =>
+  `Model: ${modelInfo(cat, s.model).name}\nSize: ${s.size}\nFormat: ${s.output_format.toUpperCase()}\nWatermark: ${s.watermark ? "ON" : "OFF"} · Rewrite: ${s.prompt_extend ? "ON" : "OFF"}`;
 
 /* ---------- generation ---------- */
 
@@ -280,11 +280,12 @@ function parseTags(text) {
   return { tokens, rest: rest.trim() };
 }
 
-function effectiveSettings(chatId, tokens, isEdit) {
-  const s = { ...settingsFor(chatId) };
+function effectiveSettings(chatId, tokens, isEdit, cat) {
+  const s = { ...settingsFor(chatId, cat) };
   let note = "";
   for (const t of tokens) {
-    if (t === "fast" || t === "lite") s.model = t === "fast" ? "sensenova-u1-fast" : "sensenova-u1.5-lite";
+    const taggedModel = modelIdByShort(cat, t);
+    if (taggedModel) s.model = taggedModel;
     else if (t === "jpeg" || t === "jpg") s.output_format = "jpeg";
     else if (t === "png") s.output_format = "png";
     else if (t === "auto") s.size = "auto";
@@ -296,25 +297,24 @@ function effectiveSettings(chatId, tokens, isEdit) {
       else note = `ignored unknown tag [${t}]`;
     }
   }
-  if (isEdit) s.model = "sensenova-u1.5-lite";
-  const rule = SIZE_RULES[s.model];
-  if (s.size !== "auto" && !rule.presets.includes(s.size)) {
-    const [w, h] = s.size.split("x").map(Number);
-    if (!(rule.check && rule.check(w, h))) {
-      note = `${note ? note + "; " : ""}[${s.size}] invalid for ${MODELS[s.model].name} — using auto`;
-      s.size = "auto";
-    }
+  if (isEdit) {
+    const id = editModelId(cat);
+    if (id) s.model = id;
+  }
+  if (!isSizeValid(cat, s.model, s.size)) {
+    note = `${note ? note + "; " : ""}[${s.size}] invalid for ${modelInfo(cat, s.model).name} — using auto`;
+    s.size = "auto";
   }
   return { s, note };
 }
 
-async function doGenerate(chatId, prompt, tokens) {
-  const { s } = effectiveSettings(chatId, tokens, false);
-  await runImageJob(chatId, "generations", `🎨 Generating (${MODELS[s.model].name} · ${s.size}) — big sizes can take a few minutes`, { prompt, s });
+async function doGenerate(chatId, prompt, tokens, cat) {
+  const { s } = effectiveSettings(chatId, tokens, false, cat);
+  await runImageJob(chatId, "generations", `🎨 Generating (${modelInfo(cat, s.model).name} · ${s.size}) — big sizes can take a few minutes`, { prompt, s }, cat);
 }
 
-async function doEdit(chatId, photoSizes, instruction, tokens) {
-  const { s } = effectiveSettings(chatId, tokens, true);
+async function doEdit(chatId, photoSizes, instruction, tokens, cat) {
+  const { s } = effectiveSettings(chatId, tokens, true, cat);
   const file = photoSizes[photoSizes.length - 1];
   const statusMsg = await send(chatId, "🖌️ Reading the photo…");
   let dataUrl;
@@ -324,10 +324,10 @@ async function doEdit(chatId, photoSizes, instruction, tokens) {
     return editMsg(chatId, statusMsg, `Could not download that photo: ${err.message}`);
   }
   await deleteMsg(chatId, statusMsg);
-  await runImageJob(chatId, "edits", `🖌️ Editing (${s.size})`, { prompt: instruction, s, images: [{ image_url: dataUrl }] });
+  await runImageJob(chatId, "edits", `🖌️ Editing (${s.size})`, { prompt: instruction, s, images: [{ image_url: dataUrl }] }, cat);
 }
 
-async function runImageJob(chatId, endpoint, label, { prompt, s, images }) {
+async function runImageJob(chatId, endpoint, label, { prompt, s, images }, cat) {
   const status = await send(chatId, label);
   const started = Date.now();
   try {
@@ -358,15 +358,16 @@ async function runImageJob(chatId, endpoint, label, { prompt, s, images }) {
     const bytes = Buffer.from(item.b64_json, "base64"); // native, instant
 
     const secs = Math.max(1, Math.round((Date.now() - started) / 1000));
+    const info = modelInfo(cat, s.model);
     const tags = [
-      `[${s.model === "sensenova-u1-fast" ? "fast" : "lite"}]`,
+      `[${info.short}]`,
       `[${s.size}]`,
       `[${s.output_format}]`,
       s.watermark ? "[watermark]" : "",
       s.prompt_extend ? "" : "[noextend]",
       images ? "[edit]" : "",
     ].join("");
-    await sendImage(chatId, bytes, `image/${s.output_format}`, `${clip(prompt, 700)}\n${tags} ${MODELS[s.model].name} · ${secs}s`);
+    await sendImage(chatId, bytes, `image/${s.output_format}`, `${clip(prompt, 700)}\n${tags} ${info.name} · ${secs}s`);
     await deleteMsg(chatId, status);
     console.log(`sent ${chatId} ${Math.round(bytes.byteLength / 1024)}KB ${secs}s ${s.size}`);
   } catch (err) {

@@ -12,33 +12,101 @@ clears the gallery). Cloudflare never persists them.
 app/
 ├── public/               # the single-page frontend (index.html + app.js)
 │   ├── index.html
-│   └── app.js
+│   ├── app.js
+│   └── models.json           # default model catalog (runtime data)
+├── shared/
+│   └── catalog.js            # catalog normalization + size/tag helpers
 ├── functions/            # Option A: Cloudflare Pages Functions (recommended)
-│   ├── _shared/auth.js       # HMAC session cookie helpers
+│   ├── _shared/
+│   │   ├── auth.js           # HMAC session cookie helpers
+│   │   └── models.js         # catalog loader (KV -> /models.json)
 │   ├── login.js              # POST /login  (password -> session cookie)
 │   ├── logout.js             # POST /logout
 │   ├── me.js                 # GET  /me     (signed-in check)
+│   ├── tg.js                 # POST /tg     (Telegram webhook bot)
 │   └── api/
 │       ├── _middleware.js    # requires the session cookie for all /api/*
+│       ├── models.js         # GET  /api/models (runtime catalog)
 │       ├── generate.js       # POST /api/generate
 │       └── proxy-image.js    # GET  /api/proxy-image
 ├── render/               # Option B: one tiny Node server for Render
-│   └── server.js         # same routes incl. auth, zero dependencies
+│   ├── server.js             # same routes incl. auth, zero dependencies
+│   ├── models.js             # catalog loader (MODELS_JSON -> models.json)
+│   └── bot.js                # long-polling Telegram bot
 └── package.json          # Option B only
 ```
 
 ## What it supports (from the SenseNova docs)
 
-- **Text→Image** — `sensenova-u1.5-lite` (generation + editing) and
-  `sensenova-u1-fast` (infographics, generation only).
+- **Text→Image** — by default `sensenova-u1.5-lite` (generation + editing) and
+  `sensenova-u1-fast` (infographics, generation only). The list is runtime
+  data, not code — see "Updating models" below.
 - **Image editing** — upload one or more images (they're sent as
-  `data:image/*;base64` URIs) plus an instruction prompt; U1.5 Lite only.
+  `data:image/*;base64` URIs) plus an instruction prompt; any catalog model
+  with `"edit": true` (U1.5 Lite by default).
 - Options exposed in the UI: size preset (auto/1024/2K/4K), output format
   (PNG/JPEG/WebP), `prompt_extend` (AI prompt rewriting), watermark.
 - Responses always come back as `b64_json` so images don't expire; the
   expiring CDN URLs are never handed to the browser.
 - Quota shown in docs: **1,500 requests / 5 hours** per model, free during
   public beta.
+
+## Updating models — config, not code
+
+Every model-specific value lives in **`public/models.json`**. At runtime the
+site fetches `/api/models`, and both Telegram bots read the same catalog, so
+the UI, menus, size chips, `[tags]`, and edit routing all follow the data:
+
+```
+public/models.json  →  /api/models  →  website
+                    ↘  /tg webhook  →  Telegram
+                    ↘  Render bot
+```
+
+### Cloudflare (no redeploy)
+
+The Functions read the catalog from KV first, then fall back to the static
+`/models.json` asset. Put a `models.json` key in the **`LOGS`** namespace you
+already bind for logs/quota — or add a dedicated KV binding named `MODELS`
+(or `CONFIG`) and use that. Editing the value in the dashboard takes effect on
+the next request; **no code change and no deploy**. Removing the KV key falls
+back to the repo's `public/models.json`.
+
+To let the app notice new upstream models, it also calls
+`GET https://token.sensenova.ai/v1/models` roughly once an hour (failures back
+off for 10 minutes) and caches the result under KV key `models.discovery`.
+`/api/models` returns ids that are not in your catalog as `suggestions`; the
+website shows them in a one-time toast so you can paste them into the
+manifest. Set `MODEL_DISCOVERY=off` to disable the check. Discovery is advice
+only — generation uses the catalog.
+
+### Render
+
+Set `MODELS_JSON` to the same JSON in Render's environment variables (the
+dashboard edit restarts the service), or edit `public/models.json` and
+redeploy. `render/server.js` serves the identical `/api/models` route, so the
+frontend needs no changes.
+
+### Manifest shape
+
+| Field | Meaning |
+|---|---|
+| `default` | Model id selected on load and used by bot defaults. |
+| `editModel` | Optional id for edits; otherwise the first model with `edit: true`. |
+| `models.<id>` | Keyed by the exact SenseNova model id. |
+| `name` | Display name (site, bot menus, captions). |
+| `short` | Tag / callback value, e.g. `lite` → `[lite]`. Must be unique; reserved words like `auto`/`png` are auto-suffixed. |
+| `desc`, `note` | UI description and bot menu note (either falls back to the other). |
+| `edit` | `true` if the model accepts `/v1/images/edits`. |
+| `sizes` | Preset sizes; `auto` is always added. |
+| `sizeMode` | `fixed` (presets only), `flex` (custom sizes checked by `sizeRule`), or `any`. |
+| `sizeRule` | For `flex`: `step` (default 32), `min`/`max` (default 512/4096), `maxRatio` (default 3). |
+
+Adding a model is one entry in that object. Removing one is deleting the
+entry; stored bot settings self-heal to the default. If a model gets new
+capabilities (editing, a new size rule), that is still just manifest data —
+never a code change. The server validates every `/api/generate` request
+against the catalog (model exists, size legal, edit capability if editing).
 
 ## Get an API key
 
@@ -65,6 +133,7 @@ app/
    - `SENSENOVA_API_KEY` = your `sk-...` key
    - `LOGIN_PASSWORD` = the password visitors must enter (pick something strong — it is the only gate)
    - Optional: `DEMO_PASSWORD` — a second, capped password for sharing (see "Usage budget"); `DEMO_LIMIT` (default 30), `QUOTA_CAP` (default 1500).
+   - Optional: `MODEL_DISCOVERY=off` disables the hourly `/v1/models` check. Model overrides live in KV (reuse `LOGS` or bind `MODELS`) — see "Updating models".
 
 ### Usage budget & demo access
 
@@ -78,8 +147,8 @@ your own unlimited sessions are unaffected). Counters expire with the bucket,
 so the window always rolls itself.
 6. Redeploy (or trigger a deploy) so the variable is live.
 
-Local testing (optional): `npx wrangler pages dev .` with the key set, then
-open <http://localhost:8788>.
+Local testing (optional): `npx wrangler pages dev public` with the key set,
+then open <http://localhost:8788>.
 
 ## Deploy — Option B: Render (Web Service)
 
@@ -94,6 +163,8 @@ zero npm dependencies, so Render's free tier works fine.
    - **Start command:** `node render/server.js`
    - **Environment variables:** `SENSENOVA_API_KEY` = your `sk-...` key and
      `LOGIN_PASSWORD` = your chosen access password
+   - Optional: `MODELS_JSON` — a full catalog override (otherwise
+     `public/models.json` is used; see "Updating models").
 4. Deploy. Render reads `PORT` from its environment automatically.
 
 > Note: Render's free tier sleeps after 15 min of inactivity, so the first
@@ -110,8 +181,8 @@ image; reply to a photo with an instruction → get an edited image.
 Settings live behind commands with inline buttons: `/model`, `/size`,
 `/format`, `/options` (watermark / rewriting toggles), `/settings`, `/reset`.
 Settings are kept in the Worker's short-term memory and can reset — the
-per-message tags `[fast] [2048x2048] [jpeg] [watermark] [noextend]` always
-work regardless.
+per-message tags (`[lite] [fast]` and any other `short` in the catalog,
+plus `[2048x2048] [jpeg] [watermark] [noextend]`) always work.
 
 1. **Create the bot:** message [@BotFather](https://t.me/BotFather) → `/newbot`
    → copy the token.
@@ -229,9 +300,9 @@ generation. Commands like `/id` still answer anyone — harmless (their own id).
 
 - The proxy **whitelists** exactly the parameters the docs define and forces
   `response_format: b64_json` and `n: 1`.
-- `prompt`, `model`, and `size` are validated server-side before any
-  upstream call, so nobody can turn your endpoint into a free relay for other
-  models.
+- `prompt`, `model`, and `size` are validated server-side against the runtime
+  catalog before any upstream call, so nobody can turn your endpoint into a
+  free relay for other models.
 - `/api/proxy-image` only forwards to `*.sensenova.ai|dev|cn` hosts — it is
   not an open proxy.
 - 429s from SenseNova (quota exhausted) are passed through with a clear

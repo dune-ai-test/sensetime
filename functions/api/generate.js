@@ -7,6 +7,8 @@ const UPSTREAM = "https://token.sensenova.ai/v1/images";
 
 import { sessionRole } from "../_shared/auth.js";
 import { usedDemo, bumpDemo, bumpGlobal, demoLimit } from "../_shared/quota.js";
+import { readCatalog } from "../_shared/models.js";
+import { isSizeValid } from "../../shared/catalog.js";
 
 const json = (obj, status = 200) =>
   new Response(JSON.stringify(obj), {
@@ -48,6 +50,21 @@ export async function onRequestPost(context) {
 
   if (!payload.model) return json({ error: { message: "model is required." } }, 400);
   if (!payload.prompt.trim()) return json({ error: { message: "prompt is required." } }, 400);
+
+  const { catalog } = await readCatalog(env, request);
+  if (!catalog) {
+    return json({ error: { message: "Model catalog is unavailable (public/models.json or models.json in KV)." } }, 500);
+  }
+  const info = catalog.models[payload.model];
+  if (!info) {
+    return json({ error: { message: `Unknown model "${payload.model}". Add it to the model catalog first.` } }, 400);
+  }
+  if (!isSizeValid(catalog, payload.model, payload.size)) {
+    return json({ error: { message: `Size ${payload.size} is not valid for ${info.name}.` } }, 400);
+  }
+  if (mode === "edit" && !info.edit) {
+    return json({ error: { message: `${info.name} does not support image editing.` } }, 400);
+  }
 
   if (mode === "edit") {
     if (!Array.isArray(body.images) || !body.images.length) {
