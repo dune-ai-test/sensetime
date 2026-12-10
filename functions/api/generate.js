@@ -5,10 +5,14 @@
  * Cloudflare's edge gives an origin 125 s to start its response (Proxy Read
  * Timeout, not configurable below Enterprise). SenseNova image jobs can take
  * several minutes, so once a job passes GENERATION_STREAM_AFTER_MS (default
- * 60 s) we return a 200 with a streaming body immediately, write a whitespace
- * heartbeat every 15 s, then stream the JSON when the upstream finishes.
- * JSON.parse ignores the leading whitespace, so the browser still uses
- * res.json() unchanged. The default hard cap is 10 minutes.
+ * 30 s) we commit to a 200 Server-Sent Events stream immediately:
+ *
+ *     : <random padding>\n\n          <- forces the edge to flush
+ *     : ping\n\n                      <- every 10 s while SenseNova works
+ *     data: {"data":[...]}\n\n        <- the real JSON when it finishes
+ *
+ * SSE is the canonical streaming content type and is not buffered the way a
+ * JSON body can be. The default hard cap is 10 minutes.
  */
 
 import { sessionRole } from "../_shared/auth.js";
@@ -19,8 +23,18 @@ import { upstreamErrorMessage } from "../../shared/upstream.js";
 
 const UPSTREAM = "https://token.sensenova.ai/v1/images";
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
-const DEFAULT_STREAM_AFTER_MS = 60 * 1000;
-const HEARTBEAT_MS = 15 * 1000;
+const DEFAULT_STREAM_AFTER_MS = 30 * 1000;
+const HEARTBEAT_MS = 10 * 1000;
+const FLUSH_BYTES = 8 * 1024;
+
+const SSE_HEADERS = {
+  "Content-Type": "text/event-stream; charset=utf-8",
+  /* no-transform is the documented opt-out from edge body inspection; the
+   * random flush comment makes compression buffers release bytes as well. */
+  "Cache-Control": "no-cache, no-store, no-transform",
+  "X-Accel-Buffering": "no",
+  "X-Nova-Stream": "sse",
+};
 
 const json = (obj, status = 200) =>
   new Response(JSON.stringify(obj), {
@@ -166,11 +180,7 @@ async function handleGenerate(context) {
     abort, deadline, state, env, role, timeoutMs,
   }), {
     status: 200,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
-      "X-Accel-Buffering": "no",
-    },
+    headers: SSE_HEADERS,
   });
 }
 
@@ -213,28 +223,25 @@ function streamBody(upstream, deadline) {
   });
 }
 
-/* Slow path. Leading spaces are legal JSON whitespace, so the client can keep
- * calling res.json(). Stop the heartbeat before the real body starts — a space
- * in the middle of JSON would break it. */
+/* Slow path. The first SSE comment is deliberately incompressible so that
+ * compression buffers at the edge have to release bytes right away. */
 function keepAliveStream(upstreamPromise, { abort, deadline, state, env, role, timeoutMs }) {
   const encoder = new TextEncoder();
   let active = null;
 
   return new ReadableStream({
     async start(controller) {
-      let jsonStarted = false;
+      let resultStarted = false;
       const send = (chunk) => {
         try { controller.enqueue(chunk); return true; }
         catch { return false; } // client went away
       };
       const sendText = (text) => send(encoder.encode(text));
       const beat = setInterval(() => {
-        if (!jsonStarted) sendText(" ".repeat(64));
+        if (!resultStarted) sendText(": ping\n\n");
       }, HEARTBEAT_MS);
 
-      /* A larger first chunk gives the edge something unambiguous to flush;
-       * whitespace is ignored by JSON.parse either way. */
-      if (!sendText(" ".repeat(1024))) {
+      if (!sendText(flushComment())) {
         clearInterval(beat);
         clearTimeout(deadline);
         abort.abort();
@@ -247,29 +254,30 @@ function keepAliveStream(upstreamPromise, { abort, deadline, state, env, role, t
         active = upstream;
 
         if (!upstream.ok) {
-          const text = await upstream.text(); // read before switching to JSON
+          const text = await upstream.text(); // read before switching to data
           clearInterval(beat);
-          jsonStarted = true;
-          sendText(JSON.stringify({
+          resultStarted = true;
+          sendText(`data: ${JSON.stringify({
             error: { message: upstreamErrorMessage(text, upstream.status), code: upstream.status },
-          }));
+          })}\n\n`);
         } else {
           await bumpQuota(env, role);
           if (!upstream.body) throw new Error("SenseNova returned an empty response body.");
           const reader = upstream.body.getReader();
-          /* Read the first chunk before committing to JSON: if the body fails
-           * immediately, the catch below can still send a clean error object. */
+          /* Read the first chunk before starting the data frame: if the body
+           * fails immediately, the catch below can still send a clean error. */
           const first = await reader.read();
           if (first.done) throw new Error("SenseNova returned an empty response body.");
-          clearInterval(beat); // no whitespace inside the JSON body
-          jsonStarted = true;
-          if (send(first.value)) {
+          clearInterval(beat); // no comments inside the data frame
+          resultStarted = true;
+          if (sendText("data: ") && send(sanitizeSse(first.value))) {
             for (;;) {
               const { done, value } = await reader.read();
               if (done) break;
-              if (!send(value)) break;
+              if (!send(sanitizeSse(value))) break;
             }
           }
+          sendText("\n\n");
         }
         try { controller.close(); } catch { /* already closed */ }
       } catch (err) {
@@ -279,7 +287,7 @@ function keepAliveStream(upstreamPromise, { abort, deadline, state, env, role, t
           : abort.signal.aborted
             ? "Generation was canceled."
             : `Could not reach SenseNova: ${err?.message || err}`;
-        if (!jsonStarted) sendText(JSON.stringify({ error: { message } }));
+        if (!resultStarted) sendText(`data: ${JSON.stringify({ error: { message } })}\n\n`);
         try { controller.close(); } catch { /* already closed */ }
       } finally {
         clearInterval(beat);
@@ -292,4 +300,31 @@ function keepAliveStream(upstreamPromise, { abort, deadline, state, env, role, t
       try { active?.body?.cancel().catch(() => {}); } catch { /* locked or gone */ }
     },
   });
+}
+
+/* A comment line full of random printable characters. Spaces compress to
+ * almost nothing, so random bytes are what force an early flush. */
+function flushComment() {
+  const bytes = new Uint8Array(FLUSH_BYTES);
+  crypto.getRandomValues(bytes);
+  let text = "";
+  for (let i = 0; i < bytes.length; i++) text += String.fromCharCode(33 + (bytes[i] % 90));
+  return `: ${text}\n\n`;
+}
+
+/* A raw CR/LF inside an SSE data field would split the frame. SenseNova
+ * returns compact JSON, where bare newlines are insignificant whitespace. */
+function sanitizeSse(chunk) {
+  let found = false;
+  for (let i = 0; i < chunk.length; i++) {
+    const b = chunk[i];
+    if (b === 10 || b === 13) { found = true; break; }
+  }
+  if (!found) return chunk;
+  const out = new Uint8Array(chunk.length);
+  for (let i = 0; i < chunk.length; i++) {
+    const b = chunk[i];
+    out[i] = b === 10 || b === 13 ? 32 : b;
+  }
+  return out;
 }

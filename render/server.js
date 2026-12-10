@@ -15,10 +15,11 @@ import { pipeline } from "node:stream/promises";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual, randomBytes } from "node:crypto";
 import { loadCatalog } from "./models.js";
 import { isSizeValid } from "../shared/catalog.js";
 import { upstreamErrorMessage } from "../shared/upstream.js";
+import { APP_VERSION } from "../shared/version.js";
 
 const ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)));
 const PUBLIC_DIR = join(ROOT, "..", "public");
@@ -28,8 +29,8 @@ const KEY = process.env.SENSENOVA_API_KEY || "";
 const PASSWORD = process.env.LOGIN_PASSWORD || "";
 const SESSION_COOKIE = "nova_session";
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
-const DEFAULT_STREAM_AFTER_MS = 60 * 1000;
-const HEARTBEAT_MS = 15 * 1000;
+const DEFAULT_STREAM_AFTER_MS = 30 * 1000;
+const HEARTBEAT_MS = 10 * 1000;
 
 const hmac = (pwd) => createHmac("sha256", String(pwd)).update("nova-session-v1").digest("hex");
 
@@ -226,49 +227,52 @@ async function handleGenerate(req, res) {
     return;
   }
 
-  /* Same 125 s proxy workaround as the Cloudflare function: commit to a
-   * streaming 200 and keep it alive until SenseNova answers. */
+  /* Same proxy workaround as the Cloudflare function: commit to an SSE
+   * stream and keep it alive until SenseNova answers. */
   if (res.destroyed) {
     clearTimeout(deadline);
     return;
   }
   res.writeHead(200, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-store, no-transform",
     "X-Accel-Buffering": "no",
+    "X-Nova-Stream": "sse",
   });
-  if (!res.destroyed) res.write(" ");
+  if (!res.destroyed) res.write(`: ${randomBytes(8192).toString("base64")}\n\n`);
 
-  let jsonStarted = false;
+  let resultStarted = false;
   const beat = setInterval(() => {
-    if (!jsonStarted && !res.destroyed) res.write(" ");
+    if (!resultStarted && !res.destroyed) res.write(": ping\n\n");
   }, HEARTBEAT_MS);
 
   try {
     const up = await upstreamPromise;
-    clearInterval(beat);
     if (!up.ok) {
       const text = await up.text();
-      jsonStarted = true;
+      clearInterval(beat);
+      resultStarted = true;
       if (!res.destroyed) {
-        res.end(JSON.stringify({
+        res.end(`data: ${JSON.stringify({
           error: { message: upstreamErrorMessage(text, up.status), code: up.status },
-        }));
+        })}\n\n`);
       }
     } else {
       if (!up.body) throw new Error("SenseNova returned an empty response body.");
-      jsonStarted = true;
-      await pipeUpstream(up, res, deadline);
+      const text = await up.text(); // buffered here; Render has the memory
+      clearInterval(beat);
+      resultStarted = true;
+      if (!res.destroyed) res.end(`data: ${text.replace(/[\r\n]/g, " ")}\n\n`);
     }
   } catch (e) {
     clearInterval(beat);
-    if (!jsonStarted) {
+    if (!resultStarted) {
       const message = state.timedOut
         ? timeoutMessage(timeoutMs)
         : abort.signal.aborted
           ? "Generation was canceled."
           : `Could not reach SenseNova: ${e.message}`;
-      if (!res.destroyed) res.end(JSON.stringify({ error: { message } }));
+      if (!res.destroyed) res.end(`data: ${JSON.stringify({ error: { message } })}\n\n`);
     } else {
       res.destroy();
     }
@@ -346,6 +350,16 @@ createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
   const p = url.pathname;
   if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
+  if (p === "/ping") {
+    return sendJson(res, 200, {
+      app: "nova-studio",
+      version: APP_VERSION,
+      runtime: "node",
+      stream: "sse",
+      streamAfterMs: positive(process.env.GENERATION_STREAM_AFTER_MS, DEFAULT_STREAM_AFTER_MS),
+      timeoutMs: positive(process.env.GENERATION_TIMEOUT_MS, DEFAULT_TIMEOUT_MS),
+    }, { "Cache-Control": "no-store" });
+  }
 
   if (p === "/login" && req.method === "POST") return handleLogin(req, res);
   if (p === "/logout" && req.method === "POST") return sendJson(res, 200, { ok: true }, { "Set-Cookie": sessionCookie("", 0) });

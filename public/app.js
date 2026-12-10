@@ -326,10 +326,9 @@ async function run() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(req),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
-    /* Long jobs are streamed as a 200 with heartbeats, so the real error can
-     * arrive inside an otherwise successful response. */
+    const data = await readGenerationResult(res);
+    /* Long jobs are streamed as a 200, so the real error can arrive inside an
+     * otherwise successful response. */
     if (data?.error?.message) throw new Error(data.error.message);
 
     slot.remove();

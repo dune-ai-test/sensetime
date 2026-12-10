@@ -113,18 +113,36 @@ against the catalog (model exists, size legal, edit capability if editing).
 
 Cloudflare's edge gives an origin **125 seconds** to start a response (Proxy
 Read Timeout; only Enterprise zones can raise it). Image jobs can take longer,
-so `/api/generate` switches to a streaming response after 60 seconds, writes a
-whitespace heartbeat every 15 seconds, then streams the real JSON when
-SenseNova finishes. `JSON.parse` ignores the leading whitespace, so the
-frontend is unchanged. The default cap is **10 minutes**:
+so `/api/generate` commits to a **Server-Sent Events** stream after 30 seconds:
+
+- a random, incompressible `: …` comment forces the edge to flush bytes,
+- `: ping` comments go out every 10 seconds while SenseNova works,
+- the finished JSON arrives in a single `data: …` frame, then the stream closes.
+
+`text/event-stream` with `Cache-Control: no-transform` is the canonical way to
+defeat response buffering; the frontend reads the stream and parses the final
+frame. The default cap is **10 minutes**:
 
 - `GENERATION_TIMEOUT_MS` — total time allowed, default `600000` (10 min).
-- `GENERATION_STREAM_AFTER_MS` — when the heartbeat starts, default `60000`.
+- `GENERATION_STREAM_AFTER_MS` — when the stream starts, default `30000`.
   Keep it below `125000` so Cloudflare sees bytes before its proxy timeout.
 
-`render/server.js` uses the same streaming pattern. This does **not** raise
+`render/server.js` uses the same SSE pattern. This does **not** raise
 Telegram's ~60 s webhook timeout — use the Render long-poll bot (below) for
 long Telegram jobs.
+
+### Checking what is deployed
+
+`GET /ping` is unauthenticated and reports the running function's version,
+stream mode, and thresholds:
+
+```
+https://<project>.pages.dev/ping
+https://<your-service>.onrender.com/ping
+```
+
+If `/ping` does not say `"version":"v0.1.18"` and `"stream":"sse"`, the host is
+still running an older build and long jobs will still hit the 125 s limit.
 
 ## Get an API key
 
@@ -152,7 +170,7 @@ long Telegram jobs.
    - `LOGIN_PASSWORD` = the password visitors must enter (pick something strong — it is the only gate)
    - Optional: `DEMO_PASSWORD` — a second, capped password for sharing (see "Usage budget"); `DEMO_LIMIT` (default 30), `QUOTA_CAP` (default 1500).
    - Optional: `MODEL_DISCOVERY=off` disables the hourly `/v1/models` check. Model overrides live in KV (reuse `LOGS` or bind `MODELS`) — see "Updating models".
-   - Optional: `GENERATION_TIMEOUT_MS` (default 600000 = 10 min) and `GENERATION_STREAM_AFTER_MS` (default 60000) — see "Long generations".
+   - Optional: `GENERATION_TIMEOUT_MS` (default 600000 = 10 min) and `GENERATION_STREAM_AFTER_MS` (default 30000) — see "Long generations".
 
 ### Usage budget & demo access
 
